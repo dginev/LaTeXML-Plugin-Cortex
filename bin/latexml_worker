@@ -26,6 +26,7 @@ use ZMQ::LibZMQ3;
 use ZMQ::Constants qw(ZMQ_DEALER ZMQ_PUSH ZMQ_SNDMORE ZMQ_DONTWAIT ZMQ_RCVMORE ZMQ_IDENTITY ZMQ_LINGER);
 use File::Temp     qw(tempfile);
 use File::Find;
+use Errno qw(ENOENT);
 use Archive::Zip qw(:CONSTANTS :ERROR_CODES);
 use List::Util   qw(min);
 use Proc::ProcessTable;
@@ -119,6 +120,7 @@ while (1) {
   # print STDERR "-- [$$] Current mem_allowance: $mem_allowance bytes\n";
   my $mem_guard      = 0;    # Guard for out-of-memory issues.
   my $throttle_guard = 1;
+  my $throttle_reason = 'did not return data to sink';
 
   print STDERR "-- [$$] waiting for jobs\n";
   my $rv = -1;
@@ -200,7 +202,10 @@ while (1) {
     print STDERR "-- [$$] task #$taskid received, but empty? skipping...\n";
   } else {
     convert($taskid, $input_filepath, $output_filepath);
-    $is_converted = (-s $output_filepath);
+    $is_converted = -s $output_filepath;
+    my $stat_failed = !defined($is_converted) && $! != ENOENT;
+    warn "-- [$$] cannot stat output for task #$taskid: $!\n" if $stat_failed;
+    $is_converted ||= 0;
     print STDERR "-- [$$] conversion #$work_counter complete.\n";
     # Let sink know a result is incoming
     print STDERR "-- [$$] responding to sink with $taskid result ($is_converted bytes)...\n";
@@ -239,7 +244,20 @@ while (1) {
         print STDERR "-- [$$] task #$taskid (worker job $work_counter) failed.\n";
       }
     }
-    else {    # Conversion failed, send an empty result body (if we had input)
+    elsif (!$stat_failed && ($ENV{CORTEX_RETRYABLE_REPORTS} || '') eq '1') {
+      # Keep the job retryable and the worker throttled. Build this small
+      # reply in memory so it also works when scratch space is exhausted.
+      my $archive = Archive::Zip->new();
+      $archive->addString("Info:cortex:retryable conversion:unknown\n"
+          . "Fatal:conversion:unknown No conversion output\nStatus:conversion:3\n", "cortex.log");
+      open(my $fh, ">", \my $bytes) or die "Cannot open failure archive: $!";
+      $archive->writeToFileHandle($fh, 1) == AZ_OK or die "Cannot write failure archive";
+      close $fh or die "Cannot close failure archive: $!";
+      print STDERR "-- [$$] task #$taskid (worker job $work_counter) failed.\n";
+      $throttle_reason = 'produced no conversion output';
+      zmq_send($sink, $bytes, length($bytes), 0);
+    }
+    else {    # Older dispatchers only retry an unusable reply.
       print STDERR "-- [$$] task #$taskid (worker job $work_counter) failed.\n";
       zmq_sendmsg($sink, "");
     }
@@ -248,7 +266,7 @@ while (1) {
   unlink($input_filepath);
   unlink($output_filepath);
   if ($throttle_guard) {
-    print STDERR "-- [$$] task #$taskid (worker job $work_counter) did not return data to sink, throttling (1 minute sleep).\n";
+    print STDERR "-- [$$] task #$taskid (worker job $work_counter) $throttle_reason, throttling (1 minute sleep).\n";
     sleep 60;
   }
 }

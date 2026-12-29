@@ -72,6 +72,18 @@ alias latexmlupraw="killall -9 perl; killall -9 latexml_worker;\
 
 ```
 
+## Reporting missing conversion output
+
+By default, the worker sends an empty result frame when a conversion leaves
+no output. This lets CorTeX v0.6.0 retry the job. That release treats a
+readable failure report as final.
+
+If your dispatcher supports [retryable reports](https://github.com/dginev/CorTeX/commit/a5bbbee55565514685d31c2385e966088893a816),
+set `CORTEX_RETRYABLE_REPORTS=1` in the environment of `latexml_harness` or
+`latexml_worker` (Docker: `-e CORTEX_RETRYABLE_REPORTS=1`). The worker then
+reports `Fatal:conversion:unknown` with a retry tag for missing or zero-byte
+output. Leave this unset if you are unsure which dispatcher is running.
+
 # Runtime Reliability
 
 It is recommended to setup all client machines that are accessing the main server via the open internet to have at least two separate DNS servers setup, as well as to have **only an IPv4 interface** enabled, with IPv6 explicitly enabled. It is a current limitation of the central CorTeX server that no robust IPv6 interface is exposed.
